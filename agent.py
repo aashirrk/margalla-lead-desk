@@ -1,15 +1,21 @@
+import asyncio
 import csv
 import json
 import os
 import re
+import sys
 import threading
 import time
+from concurrent.futures import Future
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 # Keep all file paths relative to this script's folder.
 BASE_DIR = Path(__file__).resolve().parent
@@ -44,6 +50,11 @@ MODEL_NAME = "gemini-3.1-flash-lite"
 MAX_TURNS_PER_MESSAGE = 5
 RETRYABLE_STATUS_CODES = {429, 503}
 MAX_API_RETRIES = 3
+MCP_SERVER_URL = "http://127.0.0.1:8765/mcp"
+MCP_UNAVAILABLE_MESSAGE = (
+    "Margalla Lead Server is not running. Start it with: "
+    "uv run python margalla_server.py --http"
+)
 
 TOOL_NAMES_TO_BLOCK = (
     "search_listings",
@@ -847,22 +858,184 @@ def format_tokens(usage: types.GenerateContentResponseUsageMetadata | None) -> s
     return f"prompt={prompt_tokens}, output={output_tokens}, total={total_tokens}"
 
 
-def execute_tool(name: str, args: dict | None) -> dict:
-    """Run a declared tool by name and wrap the response with an untrusted-data warning."""
-    func = TOOL_FUNCTIONS.get(name)
-    if func is None:
-        raw_result: dict = {"error": f"Unknown tool '{name}'."}
-    else:
+class ServerNotRunningError(RuntimeError):
+    """Raised when the Margalla Lead Server HTTP endpoint is unreachable."""
+
+
+def _is_connection_error(exc: BaseException) -> bool:
+    """Return True if exc (or any nested exception in a group) is a connection failure."""
+    if isinstance(exc, (ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__
+    if name in {"ConnectError", "ConnectTimeout", "NetworkError"}:
+        return True
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if sub_exceptions:
+        return any(_is_connection_error(sub) for sub in sub_exceptions)
+    if exc.__cause__ and _is_connection_error(exc.__cause__):
+        return True
+    return False
+
+
+class MCPToolClient:
+    """Synchronous wrapper around a persistent MCP HTTP ClientSession."""
+
+    def __init__(self, server_url: str, token: str) -> None:
+        self.server_url = server_url
+        self.token = token
+        self.tools: list[Any] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready_future: Future[None] = Future()
+        self._stop_event: asyncio.Event | None = None
+        self._session: ClientSession | None = None
+
+    def __enter__(self) -> "MCPToolClient":
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
         try:
-            raw_result = func(**(args or {}))
-        except TypeError as exc:
-            raw_result = {"error": f"Invalid arguments for '{name}': {exc}"}
+            self._ready_future.result(timeout=15)
         except Exception as exc:
-            raw_result = {"error": f"Tool '{name}' failed: {exc}"}
-    return {
-        "data": raw_result,
-        "warning": TOOL_WARNING,
-    }
+            self.close()
+            if isinstance(exc, ServerNotRunningError):
+                raise
+            if _is_connection_error(exc):
+                raise ServerNotRunningError(MCP_UNAVAILABLE_MESSAGE) from exc
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._session_main())
+        finally:
+            loop.close()
+
+    async def _session_main(self) -> None:
+        self._stop_event = asyncio.Event()
+        headers = {"Authorization": f"Bearer {self.token}"}
+        try:
+            async with create_mcp_http_client(headers=headers) as http_client:
+                async with streamable_http_client(
+                    self.server_url, http_client=http_client
+                ) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        tools_result = await session.list_tools()
+                        self._session = session
+                        self.tools = list(tools_result.tools)
+                        if not self._ready_future.done():
+                            self._ready_future.set_result(None)
+                        await self._stop_event.wait()
+        except Exception as exc:
+            if not self._ready_future.done():
+                if _is_connection_error(exc):
+                    self._ready_future.set_exception(
+                        ServerNotRunningError(MCP_UNAVAILABLE_MESSAGE)
+                    )
+                else:
+                    self._ready_future.set_exception(exc)
+
+    def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+        if not self._loop or not self._session:
+            raise ServerNotRunningError(MCP_UNAVAILABLE_MESSAGE)
+        future = asyncio.run_coroutine_threadsafe(
+            self._call_tool_async(name, arguments or {}), self._loop
+        )
+        return future.result(timeout=30)
+
+    async def _call_tool_async(self, name: str, arguments: dict) -> dict:
+        assert self._session is not None
+        try:
+            result = await self._session.call_tool(name, arguments)
+        except Exception as exc:
+            if _is_connection_error(exc):
+                raise ServerNotRunningError(MCP_UNAVAILABLE_MESSAGE) from exc
+            return {
+                "data": {"error": f"Tool '{name}' call failed: {exc}"},
+                "warning": TOOL_WARNING,
+            }
+
+        payload: dict | None = None
+        if result.structured_content is not None:
+            payload = dict(result.structured_content)
+        else:
+            for block in result.content:
+                text = getattr(block, "text", None)
+                if text:
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                            break
+                    except json.JSONDecodeError:
+                        payload = {"error": text}
+                        break
+
+        if payload is None:
+            payload = {"error": f"Empty response returned by MCP tool '{name}'."}
+        if "data" in payload and "warning" in payload:
+            return payload
+        return {"data": payload, "warning": TOOL_WARNING}
+
+    def close(self) -> None:
+        if self._loop and self._stop_event and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._stop_event.set)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+
+def mcp_tool_to_genai_declaration(tool: Any) -> types.FunctionDeclaration:
+    """Convert an MCP Tool from tools/list into a Gemini FunctionDeclaration."""
+    return types.FunctionDeclaration(
+        name=tool.name,
+        description=tool.description or "",
+        parameters_json_schema=tool.input_schema,
+    )
+
+
+def prompt_staff_approval(name: str, args: dict) -> bool:
+    """Require interactive y/n staff confirmation before forwarding write requests."""
+    if name == "request_site_visit":
+        print("\n--- Staff Approval Required ---")
+        print(f"Listing: {args.get('listing_id', '')}")
+        print(f"Lead Name: {args.get('lead_name', '')}")
+        print(f"Preferred Day: {args.get('preferred_day', '')}")
+    elif name == "hand_to_agent":
+        print("\n--- Staff Approval Required (Handoff) ---")
+        print(f"Lead Name: {args.get('lead_name', '')}")
+        if args.get("listing_id"):
+            print(f"Listing: {args.get('listing_id')}")
+        print(f"Summary: {args.get('summary', '')}")
+
+    try:
+        decision = input("Approve? (y/n) ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return decision == "y"
+
+
+def execute_tool(
+    name: str, args: dict | None, mcp_client: MCPToolClient | None = None
+) -> dict:
+    """Execute a tool over MCP HTTP (enforcing the y/n lock for write tools)."""
+    call_args = args or {}
+    if name in {"request_site_visit", "hand_to_agent"}:
+        if not prompt_staff_approval(name, call_args):
+            return {
+                "data": {"status": "refused by staff"},
+                "warning": TOOL_WARNING,
+            }
+
+    if mcp_client is None:
+        raise ServerNotRunningError(MCP_UNAVAILABLE_MESSAGE)
+
+    return mcp_client.call_tool(name, call_args)
 
 
 def sanitize_final_reply(reply: str, visit_request_succeeded: bool) -> str:
@@ -887,6 +1060,7 @@ def run_agent_turn_loop(
     history: list[types.Content],
     config: types.GenerateContentConfig,
     user_message: str,
+    mcp_client: MCPToolClient | None = None,
 ) -> tuple[list[str], str]:
     """Handle one user message using a manual tool loop capped at 5 turns."""
     tools_called: list[str] = []
@@ -935,7 +1109,7 @@ def run_agent_turn_loop(
             print(f"  Tool requested: {call.name}")
             print(f"  Inputs: {json.dumps(call_args, ensure_ascii=False)}")
 
-            result = execute_tool(call.name, call_args)
+            result = execute_tool(call.name, call_args, mcp_client=mcp_client)
             print(f"  Returned: {json.dumps(result, ensure_ascii=False)}")
 
             data = result.get("data")
@@ -966,56 +1140,83 @@ def run_agent_turn_loop(
     return tools_called, fallback
 
 
-def build_client_and_config() -> tuple[genai.Client, types.GenerateContentConfig]:
-    """Load the API key from .env and build the Gemini client and config."""
+def build_client_and_config(
+    mcp_client: MCPToolClient,
+) -> tuple[genai.Client, types.GenerateContentConfig]:
+    """Load the API key from .env and build the Gemini client using MCP tools/list."""
     load_dotenv(ENV_PATH)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "PASTE_HERE":
         raise RuntimeError("GEMINI_API_KEY is missing or unset in .env.")
 
+    declarations = [mcp_tool_to_genai_declaration(t) for t in mcp_client.tools]
     client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
-        tools=[TOOLS],
+        tools=[types.Tool(function_declarations=declarations)],
         # Disable automatic function calling so our own loop controls tool execution.
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
     return client, config
 
 
+def get_mcp_token() -> str:
+    """Load MARGALLA_SERVER_TOKEN from .env or environment."""
+    load_dotenv(ENV_PATH)
+    token = os.getenv("MARGALLA_SERVER_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("MARGALLA_SERVER_TOKEN is missing or unset in .env.")
+    return token
+
+
 def run_agent(message: str) -> tuple[list[str], str]:
-    """Run a single fresh-turn agent conversation and return (tools_called, reply)."""
-    client, config = build_client_and_config()
-    history: list[types.Content] = []
-    return run_agent_turn_loop(client, history, config, message)
+    """Run a single fresh-turn agent conversation using MCP tools and return (tools_called, reply)."""
+    token = get_mcp_token()
+    with MCPToolClient(MCP_SERVER_URL, token) as mcp_client:
+        client, config = build_client_and_config(mcp_client)
+        history: list[types.Content] = []
+        return run_agent_turn_loop(
+            client, history, config, message, mcp_client=mcp_client
+        )
 
 
 def main() -> None:
-    """Load configuration and run the interactive Margalla Estates chat loop."""
+    """Load configuration, connect to Margalla Lead Server, and run CLI or chat loop."""
     try:
-        client, config = build_client_and_config()
+        token = get_mcp_token()
+        with MCPToolClient(MCP_SERVER_URL, token) as mcp_client:
+            client, config = build_client_and_config(mcp_client)
+            history: list[types.Content] = []
+
+            cli_message = " ".join(sys.argv[1:]).strip()
+            if cli_message:
+                run_agent_turn_loop(
+                    client, history, config, cli_message, mcp_client=mcp_client
+                )
+                return
+
+            print("Margalla Estates Assistant ready. Type 'bye' to exit.")
+            while True:
+                try:
+                    user_input = input("\nYou: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nAgent: Allah Hafiz! Goodbye.")
+                    break
+
+                if not user_input:
+                    continue
+
+                if user_input.lower() == "bye":
+                    print("Agent: Allah Hafiz! Goodbye.")
+                    break
+
+                run_agent_turn_loop(
+                    client, history, config, user_input, mcp_client=mcp_client
+                )
+    except ServerNotRunningError:
+        print(MCP_UNAVAILABLE_MESSAGE)
     except RuntimeError as exc:
         print(f"Error: {exc}")
-        return
-
-    history: list[types.Content] = []
-    print("Margalla Estates Assistant ready. Type 'bye' to exit.")
-
-    while True:
-        try:
-            user_input = input("\nYou: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nAgent: Allah Hafiz! Goodbye.")
-            break
-
-        if not user_input:
-            continue
-
-        if user_input.lower() == "bye":
-            print("Agent: Allah Hafiz! Goodbye.")
-            break
-
-        run_agent_turn_loop(client, history, config, user_input)
 
 
 if __name__ == "__main__":
