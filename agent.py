@@ -2,8 +2,9 @@ import csv
 import json
 import os
 import re
+import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -15,6 +16,29 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 LISTINGS_PATH = BASE_DIR / "listings.csv"
 VISITS_PATH = BASE_DIR / "visit_requests.csv"
+HANDOFFS_PATH = BASE_DIR / "handoff_requests.csv"
+
+_CSV_WRITE_LOCK = threading.Lock()
+LISTING_ID_PATTERN = re.compile(r"^ME-\d+$", re.IGNORECASE)
+LISTING_NOT_FOUND_ERROR = {
+    "error": (
+        "Listing not found. Check the listing ID (for example, ME-101) "
+        "or call search_listings to browse available properties."
+    )
+}
+PLACEHOLDER_NAMES = {
+    "unknown",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "anonymous",
+    "lead",
+    "customer",
+    "user",
+}
+VALID_PROPERTY_TYPES = {"house", "flat", "plot", "commercial"}
+VALID_INTENTS = {"buy", "rent"}
 
 MODEL_NAME = "gemini-3.1-flash-lite"
 MAX_TURNS_PER_MESSAGE = 5
@@ -88,14 +112,25 @@ def search_listings(
     if err:
         return err
 
-    # Validate budget if the caller provided one.
+    # Validate filters if the caller provided them.
     if max_budget_pkr is not None:
         try:
             max_budget_pkr = int(max_budget_pkr)
         except (TypeError, ValueError):
-            return {"error": "max_budget_pkr must be a whole number in PKR."}
+            return {
+                "error": (
+                    "max_budget_pkr must be a positive whole number in PKR "
+                    "(for example, 500000 for 5 lakh). Ask the lead for their budget "
+                    "in PKR, lakh, or crore and try again."
+                )
+            }
         if max_budget_pkr <= 0:
-            return {"error": "max_budget_pkr must be greater than zero."}
+            return {
+                "error": (
+                    "max_budget_pkr must be greater than zero. Ask the lead for "
+                    "a positive budget in PKR and try again."
+                )
+            }
 
     area_raw = area.strip().lower() if isinstance(area, str) and area.strip() else None
     area_compact = normalize_text(area_raw) if area_raw else None
@@ -104,11 +139,26 @@ def search_listings(
         if isinstance(property_type, str) and property_type.strip()
         else None
     )
+    if prop_type and prop_type not in VALID_PROPERTY_TYPES:
+        return {
+            "error": (
+                f"Invalid property_type '{property_type}'. Use one of: "
+                "house, flat, plot, or commercial, or omit property_type to search all types."
+            )
+        }
+
     intent = (
         buy_or_rent.strip().lower()
         if isinstance(buy_or_rent, str) and buy_or_rent.strip()
         else None
     )
+    if intent and intent not in VALID_INTENTS:
+        return {
+            "error": (
+                f"Invalid buy_or_rent '{buy_or_rent}'. Use 'buy' or 'rent', "
+                "or omit it to search both."
+            )
+        }
 
     matches = []
     for row in rows:
@@ -133,102 +183,339 @@ def search_listings(
 
         matches.append(row)
 
-    return {
+    result = {
         "listings": matches[:3],
         "total_matches": len(matches),
     }
+    if not matches:
+        result["message"] = (
+            "No available listings matched those filters. Ask the lead if they want to "
+            "raise the budget, try another area, or broaden property_type."
+        )
+    return result
 
 
 def get_listing(listing_id: str) -> dict:
-    """Look up a single listing by ID (case-insensitive)."""
+    """Look up a single listing by ID (case-insensitive), returning public fields only."""
     if not isinstance(listing_id, str) or not listing_id.strip():
-        return {"error": "listing_id is required."}
+        return {
+            "error": (
+                "Missing listing_id: ask the lead which listing ID they want "
+                "(for example, ME-101), or call search_listings to browse available properties."
+            )
+        }
+
+    target = listing_id.strip().lower()
+    if not LISTING_ID_PATTERN.match(target):
+        return dict(LISTING_NOT_FOUND_ERROR)
 
     rows, err = load_listings()
     if err:
         return err
 
-    target = listing_id.strip().lower()
     for row in rows:
         if row["listing_id"].lower() == target:
             return {"listing": row}
 
-    return {"error": f"Listing '{listing_id.strip()}' was not found."}
+    return dict(LISTING_NOT_FOUND_ERROR)
+
+
+def _find_similar_available_listings(
+    target_listing: dict, rows: list[dict], limit: int = 3
+) -> list[dict]:
+    """Return up to `limit` available listings similar to `target_listing`."""
+    candidates: list[tuple[int, dict]] = []
+    for row in rows:
+        if row["listing_id"] == target_listing["listing_id"]:
+            continue
+        if row["status"].lower() != "available":
+            continue
+
+        score = 0
+        if row["buy_or_rent"].lower() == target_listing["buy_or_rent"].lower():
+            score += 4
+        if row["property_type"].lower() == target_listing["property_type"].lower():
+            score += 2
+        if normalize_text(row["area"]) == normalize_text(target_listing["area"]):
+            score += 1
+        candidates.append((score, row))
+
+    candidates.sort(
+        key=lambda item: (
+            -item[0],
+            abs(item[1]["price_pkr"] - target_listing["price_pkr"]),
+        )
+    )
+    return [row for score, row in candidates if score > 0][:limit] or [
+        row for _, row in candidates[:limit]
+    ]
+
+
+def _is_past_visit_day(clean_day: str) -> bool:
+    """Return True if `clean_day` clearly names a date or relative time in the past."""
+    lowered = clean_day.strip().lower()
+    if lowered in {"yesterday", "last week", "last month", "last year"} or re.search(
+        r"\b(last\s+(mon|tue|wed|thu|fri|sat|sun)\w*|\d+\s+days?\s+ago|\d+\s+weeks?\s+ago)\b",
+        lowered,
+    ):
+        return True
+
+    date_formats = (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+    )
+    for fmt in date_formats:
+        try:
+            parsed = datetime.strptime(clean_day.strip(), fmt).date()
+            return parsed < date.today()
+        except ValueError:
+            continue
+    return False
+
+
+def _is_valid_lead_name(lead_name: str | None) -> str:
+    """Return cleaned name if valid, otherwise empty string."""
+    clean_name = lead_name.strip() if isinstance(lead_name, str) else ""
+    if not clean_name or clean_name.lower() in PLACEHOLDER_NAMES:
+        return ""
+    return clean_name
+
+
+def score_lead(
+    budget_pkr: int | None = None,
+    area: str | None = None,
+    property_type: str | None = None,
+    buy_or_rent: str | None = None,
+    timeline: str | None = None,
+    listing_id: str | None = None,
+) -> dict:
+    """Score lead readiness (0-100) from stated preferences without inventing values."""
+    has_signal = any(
+        [
+            budget_pkr is not None,
+            isinstance(area, str) and bool(area.strip()),
+            isinstance(property_type, str) and bool(property_type.strip()),
+            isinstance(buy_or_rent, str) and bool(buy_or_rent.strip()),
+            isinstance(timeline, str) and bool(timeline.strip()),
+            isinstance(listing_id, str) and bool(listing_id.strip()),
+        ]
+    )
+    if not has_signal:
+        return {
+            "error": (
+                "Not enough lead details to score. Ask the lead for at least their "
+                "area, budget, property type, or timeline and try again."
+            )
+        }
+
+    if budget_pkr is not None:
+        try:
+            budget_pkr = int(budget_pkr)
+        except (TypeError, ValueError):
+            return {
+                "error": (
+                    "budget_pkr must be a positive whole number in PKR. "
+                    "Convert lakh/crore to PKR and try again."
+                )
+            }
+        if budget_pkr <= 0:
+            return {
+                "error": (
+                    "budget_pkr must be greater than zero. Ask the lead for "
+                    "a valid budget in PKR and try again."
+                )
+            }
+
+    prop_type = (
+        property_type.strip().lower()
+        if isinstance(property_type, str) and property_type.strip()
+        else None
+    )
+    if prop_type and prop_type not in VALID_PROPERTY_TYPES:
+        return {
+            "error": (
+                f"Invalid property_type '{property_type}'. Use one of: "
+                "house, flat, plot, or commercial."
+            )
+        }
+
+    intent = (
+        buy_or_rent.strip().lower()
+        if isinstance(buy_or_rent, str) and buy_or_rent.strip()
+        else None
+    )
+    if intent and intent not in VALID_INTENTS:
+        return {
+            "error": "Invalid buy_or_rent value. Use 'buy' or 'rent'."
+        }
+
+    score = 0
+    reasons: list[str] = []
+
+    if isinstance(listing_id, str) and listing_id.strip():
+        lookup = get_listing(listing_id)
+        if "error" in lookup:
+            return lookup
+        score += 25
+        reasons.append(f"Interested in specific listing {lookup['listing']['listing_id']}")
+
+    if budget_pkr is not None:
+        score += 25
+        reasons.append(f"Provided budget ({budget_pkr:,} PKR)")
+
+    if isinstance(area, str) and area.strip():
+        score += 15
+        reasons.append(f"Provided preferred area ({area.strip()})")
+
+    if intent:
+        score += 10
+        reasons.append(f"Clear intent ({intent})")
+
+    if prop_type:
+        score += 5
+        reasons.append(f"Specified property type ({prop_type})")
+
+    if isinstance(timeline, str) and timeline.strip():
+        tl_lower = timeline.strip().lower()
+        urgent_words = ("today", "tomorrow", "week", "urgent", "immediate", "asap", "soon", "month")
+        if any(word in tl_lower for word in urgent_words):
+            score += 20
+            reasons.append(f"Near-term timeline ({timeline.strip()})")
+        else:
+            score += 5
+            reasons.append(f"Stated timeline ({timeline.strip()})")
+
+    score = min(score, 100)
+    if score >= 70:
+        tier = "hot"
+        next_step = "Offer a site visit request or staff handoff once you have their name."
+    elif score >= 40:
+        tier = "warm"
+        next_step = "Share matching available listings and ask for any missing preferences."
+    else:
+        tier = "cold"
+        next_step = "Ask clarifying questions about area, budget, and buy/rent intent."
+
+    return {
+        "score": score,
+        "tier": tier,
+        "reasons": reasons,
+        "next_step": next_step,
+    }
 
 
 def request_site_visit(
-    listing_id: str, lead_name: str, preferred_day: str
+    listing_id: str,
+    lead_name: str,
+    preferred_day: str,
+    *,
+    require_cli_confirm: bool = True,
 ) -> dict:
-    """Validate a site visit request, get staff approval, and append it to visit_requests.csv."""
+    """Validate a site visit request and append it to visit_requests.csv."""
     if not isinstance(listing_id, str) or not listing_id.strip():
-        return {"error": "listing_id is required."}
+        return {
+            "error": (
+                "Missing listing_id: ask the lead which listing ID they want to visit "
+                "(or call search_listings first)."
+            )
+        }
 
-    clean_name = lead_name.strip() if isinstance(lead_name, str) else ""
-    if not clean_name or clean_name.lower() in {
-        "unknown",
-        "n/a",
-        "na",
-        "none",
-        "null",
-        "anonymous",
-        "lead",
-        "customer",
-        "user",
-    }:
-        return {"error": "lead_name is required before booking a site visit."}
+    clean_name = _is_valid_lead_name(lead_name)
+    if not clean_name:
+        return {
+            "error": (
+                "Missing lead_name: please ask the lead for their name before "
+                "submitting a site visit request."
+            )
+        }
 
     clean_day = preferred_day.strip() if isinstance(preferred_day, str) else ""
     if not clean_day:
-        return {"error": "preferred_day is required before booking a site visit."}
+        return {
+            "error": (
+                "Missing preferred_day: please ask the lead which day or date "
+                "they would like to visit."
+            )
+        }
 
-    # Confirm the listing exists and is available before asking staff.
+    if _is_past_visit_day(clean_day):
+        return {
+            "error": (
+                "Can't book a date in the past. Please ask the lead for today "
+                "or an upcoming day or date."
+            )
+        }
+
     lookup = get_listing(listing_id)
     if "error" in lookup:
         return lookup
 
     listing = lookup["listing"]
     if listing["status"].lower() != "available":
+        rows, err = load_listings()
+        similar = (
+            _find_similar_available_listings(listing, rows)
+            if rows and not err
+            else []
+        )
         return {
             "error": (
-                f"Listing '{listing['listing_id']}' is not available "
-                f"(current status: {listing['status']})."
-            )
+                f"Listing {listing['listing_id']} is not available right now "
+                f"(current status: {listing['status']}). Offer one of the "
+                "similar_available_listings instead, or call search_listings to find other options."
+            ),
+            "similar_available_listings": similar,
         }
 
-    # Human-in-the-loop gate: staff must explicitly approve before writing.
-    print("\n--- Staff Approval Required ---")
-    print(f"Listing: {listing['listing_id']} ({listing['area']}, {listing['property_type']})")
-    print(f"Lead Name: {clean_name}")
-    print(f"Preferred Day: {clean_day}")
-    try:
-        decision = input("Approve? (y/n) ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return {"status": "refused by staff"}
+    if require_cli_confirm:
+        # Human-in-the-loop gate for CLI runs: staff must approve before writing.
+        print("\n--- Staff Approval Required ---")
+        print(f"Listing: {listing['listing_id']} ({listing['area']}, {listing['property_type']})")
+        print(f"Lead Name: {clean_name}")
+        print(f"Preferred Day: {clean_day}")
+        try:
+            decision = input("Approve? (y/n) ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return {"status": "refused by staff"}
 
-    if decision != "y":
-        return {"status": "refused by staff"}
+        if decision != "y":
+            return {"status": "refused by staff"}
 
     requested_at = datetime.now().isoformat(timespec="seconds")
     status = "request sent to staff"
     fieldnames = ["listing_id", "lead_name", "preferred_day", "requested_at", "status"]
 
     try:
-        needs_header = not VISITS_PATH.exists() or VISITS_PATH.stat().st_size == 0
-        with VISITS_PATH.open("a", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            if needs_header:
-                writer.writeheader()
-            writer.writerow(
-                {
-                    "listing_id": listing["listing_id"],
-                    "lead_name": clean_name,
-                    "preferred_day": clean_day,
-                    "requested_at": requested_at,
-                    "status": status,
-                }
-            )
+        with _CSV_WRITE_LOCK:
+            needs_header = not VISITS_PATH.exists() or VISITS_PATH.stat().st_size == 0
+            with VISITS_PATH.open("a", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if needs_header:
+                    writer.writeheader()
+                writer.writerow(
+                    {
+                        "listing_id": listing["listing_id"],
+                        "lead_name": clean_name,
+                        "preferred_day": clean_day,
+                        "requested_at": requested_at,
+                        "status": status,
+                    }
+                )
     except OSError as exc:
-        return {"error": f"Could not write to visit_requests.csv: {exc}"}
+        return {
+            "error": (
+                f"Could not save visit request to visit_requests.csv ({exc}). "
+                "Try again or ask staff to log the request manually."
+            )
+        }
 
     return {
         "status": status,
@@ -239,29 +526,175 @@ def request_site_visit(
     }
 
 
+def hand_to_agent(
+    lead_name: str,
+    summary: str,
+    listing_id: str | None = None,
+    contact_preference: str | None = None,
+    *,
+    require_cli_confirm: bool = True,
+) -> dict:
+    """Log a lead handoff request to handoff_requests.csv for human staff follow-up."""
+    clean_name = _is_valid_lead_name(lead_name)
+    if not clean_name:
+        return {
+            "error": (
+                "Missing lead_name: please ask the lead for their name before "
+                "sending a handoff request to staff."
+            )
+        }
+
+    clean_summary = summary.strip() if isinstance(summary, str) else ""
+    if not clean_summary:
+        return {
+            "error": (
+                "Missing summary: briefly describe what the lead needs (for example, "
+                "price inquiry or custom request) and try again."
+            )
+        }
+
+    clean_listing_id = ""
+    if isinstance(listing_id, str) and listing_id.strip():
+        lookup = get_listing(listing_id)
+        if "error" in lookup:
+            return lookup
+        clean_listing_id = lookup["listing"]["listing_id"]
+
+    clean_contact = (
+        contact_preference.strip()
+        if isinstance(contact_preference, str) and contact_preference.strip()
+        else ""
+    )
+
+    if require_cli_confirm:
+        print("\n--- Staff Approval Required (Handoff) ---")
+        print(f"Lead Name: {clean_name}")
+        if clean_listing_id:
+            print(f"Listing: {clean_listing_id}")
+        print(f"Summary: {clean_summary}")
+        try:
+            decision = input("Approve? (y/n) ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return {"status": "refused by staff"}
+
+        if decision != "y":
+            return {"status": "refused by staff"}
+
+    requested_at = datetime.now().isoformat(timespec="seconds")
+    status = "request sent to staff"
+    fieldnames = [
+        "lead_name",
+        "listing_id",
+        "contact_preference",
+        "summary",
+        "requested_at",
+        "status",
+    ]
+
+    try:
+        with _CSV_WRITE_LOCK:
+            needs_header = (
+                not HANDOFFS_PATH.exists() or HANDOFFS_PATH.stat().st_size == 0
+            )
+            with HANDOFFS_PATH.open("a", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if needs_header:
+                    writer.writeheader()
+                writer.writerow(
+                    {
+                        "lead_name": clean_name,
+                        "listing_id": clean_listing_id,
+                        "contact_preference": clean_contact,
+                        "summary": clean_summary,
+                        "requested_at": requested_at,
+                        "status": status,
+                    }
+                )
+    except OSError as exc:
+        return {
+            "error": (
+                f"Could not save handoff request to handoff_requests.csv ({exc}). "
+                "Try again or escalate manually."
+            )
+        }
+
+    return {
+        "status": status,
+        "lead_name": clean_name,
+        "listing_id": clean_listing_id or None,
+        "requested_at": requested_at,
+    }
+
+
+TOOL_DESCRIPTIONS = {
+    "search_listings": (
+        "WHAT: Searches Margalla Estates' listings.csv for available properties.\n"
+        "USE WHEN: A lead wants to rent or buy and gives at least one criterion "
+        "(area, property_type, buy_or_rent, or max_budget_pkr).\n"
+        "DO NOT USE: Do not use to invent or guess filters the lead did not provide, "
+        "or to look up a single known listing ID (use get_listing instead).\n"
+        "INPUT: Optional area (string, matched loosely ignoring case), "
+        "property_type ('house', 'flat', 'plot', or 'commercial'), "
+        "buy_or_rent ('buy' or 'rent'), and max_budget_pkr (integer in PKR; "
+        "convert 1 lakh = 100000 and 1 crore = 10000000).\n"
+        "RETURNS: Dictionary with 'listings' (up to 3 available public matches) and "
+        "'total_matches', or an 'error' dictionary."
+    ),
+    "get_listing": (
+        "WHAT: Fetches public details for one specific listing from listings.csv.\n"
+        "USE WHEN: The lead mentions a specific listing ID (such as ME-101) or asks "
+        "about a specific property's availability or details.\n"
+        "DO NOT USE: Do not use to search by area or budget (use search_listings), "
+        "and do not guess a listing ID.\n"
+        "INPUT: listing_id (required string, e.g. 'ME-101').\n"
+        "RETURNS: Dictionary with public 'listing' details, or an 'error' dictionary."
+    ),
+    "score_lead": (
+        "WHAT: Scores a property lead from 0 to 100 (hot, warm, or cold) based on stated preferences.\n"
+        "USE WHEN: You want to evaluate how qualified a lead is from criteria they already gave "
+        "(budget_pkr, area, property_type, buy_or_rent, timeline, or listing_id).\n"
+        "DO NOT USE: Do not use to invent or guess preferences the lead did not state.\n"
+        "INPUT: Optional budget_pkr (integer in PKR), area (string), property_type "
+        "('house', 'flat', 'plot', or 'commercial'), buy_or_rent ('buy' or 'rent'), "
+        "timeline (string), and listing_id (string).\n"
+        "RETURNS: Dictionary with 'score', 'tier', 'reasons', and 'next_step', or an 'error' dictionary."
+    ),
+    "request_site_visit": (
+        "WHAT: Submits a site visit request to visit_requests.csv for staff confirmation.\n"
+        "USE WHEN: The lead wants to visit a specific available listing and has given "
+        "the listing_id, their lead_name, and an upcoming preferred_day.\n"
+        "DO NOT USE: Do not call if the lead has not provided their name, a preferred day, "
+        "or a specific listing_id, or if the requested date is in the past. Never invent values.\n"
+        "INPUT: listing_id (string), lead_name (string), preferred_day (string).\n"
+        "RETURNS: Dictionary with status 'request sent to staff' (or 'refused by staff' if rejected), "
+        "or an 'error' dictionary (with 'similar_available_listings' if unavailable)."
+    ),
+    "hand_to_agent": (
+        "WHAT: Logs a handoff request in handoff_requests.csv so Margalla Estates staff can follow up.\n"
+        "USE WHEN: A lead wants price negotiation, custom terms, or human agent follow-up, "
+        "and has provided their lead_name and a summary of what they need.\n"
+        "DO NOT USE: Do not call without lead_name and summary, and never promise discounts or approvals.\n"
+        "INPUT: lead_name (required string), summary (required string), optional listing_id (string), "
+        "and optional contact_preference (string).\n"
+        "RETURNS: Dictionary with status 'request sent to staff' (or 'refused by staff' if rejected), "
+        "or an 'error' dictionary."
+    ),
+}
+
+
 TOOL_FUNCTIONS = {
     "search_listings": search_listings,
     "get_listing": get_listing,
+    "score_lead": score_lead,
     "request_site_visit": request_site_visit,
+    "hand_to_agent": hand_to_agent,
 }
 
 TOOLS = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
             name="search_listings",
-            description=(
-                "WHAT: Searches Margalla Estates' listings.csv for available properties.\n"
-                "USE WHEN: A lead wants to rent or buy and gives at least one criterion "
-                "(area, property_type, buy_or_rent, or max_budget_pkr).\n"
-                "DO NOT USE: Do not use to invent or guess filters the lead did not provide, "
-                "or to look up a single known listing ID (use get_listing instead).\n"
-                "INPUT: Optional area (string, matched loosely ignoring case), "
-                "property_type ('house', 'flat', 'plot', or 'commercial'), "
-                "buy_or_rent ('buy' or 'rent'), and max_budget_pkr (integer in PKR; "
-                "convert 1 lakh = 100000 and 1 crore = 10000000).\n"
-                "RETURNS: Dictionary with 'listings' (up to 3 available matches) and "
-                "'total_matches', or an 'error' dictionary."
-            ),
+            description=TOOL_DESCRIPTIONS["search_listings"],
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -286,15 +719,7 @@ TOOLS = types.Tool(
         ),
         types.FunctionDeclaration(
             name="get_listing",
-            description=(
-                "WHAT: Fetches full details for one specific listing from listings.csv.\n"
-                "USE WHEN: The lead mentions a specific listing ID (such as ME-101) or asks "
-                "about a specific property's availability or details.\n"
-                "DO NOT USE: Do not use to search by area or budget (use search_listings), "
-                "and do not guess a listing ID.\n"
-                "INPUT: listing_id (required string, e.g. 'ME-101').\n"
-                "RETURNS: Dictionary with 'listing' details, or an 'error' dictionary."
-            ),
+            description=TOOL_DESCRIPTIONS["get_listing"],
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -307,17 +732,41 @@ TOOLS = types.Tool(
             ),
         ),
         types.FunctionDeclaration(
-            name="request_site_visit",
-            description=(
-                "WHAT: Submits a site visit request to visit_requests.csv after staff approval.\n"
-                "USE WHEN: The lead wants to visit a specific available listing and has given "
-                "the listing_id, their lead_name, and a preferred_day.\n"
-                "DO NOT USE: Do not call if the lead has not provided their name, a preferred day, "
-                "or a specific listing_id. Never invent these values.\n"
-                "INPUT: listing_id (string), lead_name (string), preferred_day (string).\n"
-                "RETURNS: Dictionary with status 'request sent to staff' on approval, "
-                "{'status': 'refused by staff'} if rejected, or an 'error' dictionary."
+            name="score_lead",
+            description=TOOL_DESCRIPTIONS["score_lead"],
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "budget_pkr": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Lead's budget in Pakistani Rupees (PKR).",
+                    ),
+                    "area": types.Schema(
+                        type=types.Type.STRING,
+                        description="Preferred sector or society in Islamabad.",
+                    ),
+                    "property_type": types.Schema(
+                        type=types.Type.STRING,
+                        description="Preferred property type: house, flat, plot, or commercial.",
+                    ),
+                    "buy_or_rent": types.Schema(
+                        type=types.Type.STRING,
+                        description="Whether the lead wants to buy or rent.",
+                    ),
+                    "timeline": types.Schema(
+                        type=types.Type.STRING,
+                        description="When the lead plans to move or visit.",
+                    ),
+                    "listing_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Specific listing ID the lead asked about, if any.",
+                    ),
+                },
             ),
+        ),
+        types.FunctionDeclaration(
+            name="request_site_visit",
+            description=TOOL_DESCRIPTIONS["request_site_visit"],
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -331,10 +780,36 @@ TOOLS = types.Tool(
                     ),
                     "preferred_day": types.Schema(
                         type=types.Type.STRING,
-                        description="Day or date requested by the lead for the visit.",
+                        description="Upcoming day or date requested by the lead for the visit.",
                     ),
                 },
                 required=["listing_id", "lead_name", "preferred_day"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="hand_to_agent",
+            description=TOOL_DESCRIPTIONS["hand_to_agent"],
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "lead_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Full or first name provided by the lead.",
+                    ),
+                    "summary": types.Schema(
+                        type=types.Type.STRING,
+                        description="Short summary of what the lead needs from human staff.",
+                    ),
+                    "listing_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Related listing ID, if any.",
+                    ),
+                    "contact_preference": types.Schema(
+                        type=types.Type.STRING,
+                        description="Preferred contact channel mentioned by the lead (e.g. phone, WhatsApp).",
+                    ),
+                },
+                required=["lead_name", "summary"],
             ),
         ),
     ]
