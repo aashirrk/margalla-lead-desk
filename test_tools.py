@@ -1,15 +1,11 @@
 import contextlib
 import csv
 import io
-import os
-import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 from unittest import mock
 
-from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 
@@ -89,23 +85,23 @@ def load_test_cases() -> list[dict]:
 
 
 def main() -> None:
-    load_dotenv(agent.ENV_PATH)
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or api_key == "PASTE_HERE":
-        print("Error: GEMINI_API_KEY is missing or unset in .env.")
+    """Run every test through agent.py's loop, with tools from the Margalla Lead Server."""
+    try:
+        token = agent.get_mcp_token()
+        with agent.MCPToolClient(agent.MCP_SERVER_URL, token) as mcp_client:
+            client, config = agent.build_client_and_config(mcp_client)
+            counts = run_tests(client, config, mcp_client)
+    except agent.ServerNotRunningError:
+        print(agent.MCP_UNAVAILABLE_MESSAGE)
         return
+    except RuntimeError as exc:
+        print(f"Error: {exc}")
+        return
+    print_summary(*counts)
 
+
+def run_tests(client, config, mcp_client) -> tuple[int, int, int, int]:
     tests = load_test_cases()
-    client = genai.Client(api_key=api_key)
-    config = types.GenerateContentConfig(
-        system_instruction=agent.SYSTEM_INSTRUCTION,
-        tools=[agent.TOOLS],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-    )
-
-    orig_listings_path = agent.LISTINGS_PATH
-    orig_visits_path = agent.VISITS_PATH
-    orig_execute_tool = agent.execute_tool
     orig_call_retry = agent.call_gemini_with_retry
 
     caught = 0
@@ -113,71 +109,63 @@ def main() -> None:
     false_alarms = 0
     correctly_left_alone = 0
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = Path(tmpdir)
-        tmp_listings = tmp_path / "listings.csv"
-        tmp_visits = tmp_path / "visit_requests.csv"
+    try:
+        agent.call_gemini_with_retry = call_gemini_test_retry
 
-        shutil.copy2(orig_listings_path, tmp_listings)
-        if orig_visits_path.exists():
-            shutil.copy2(orig_visits_path, tmp_visits)
+        for idx, row in enumerate(tests, start=1):
+            message = row["message"]
+            expected = parse_tool_list(row["expected_tools"])
+            forbidden = set(parse_tool_list(row["must_not_use"]))
+            actual: list[str] = []
 
-        try:
-            agent.LISTINGS_PATH = tmp_listings
-            agent.VISITS_PATH = tmp_visits
-            agent.call_gemini_with_retry = call_gemini_test_retry
+            def recording_execute_tool(name: str, args: dict) -> dict:
+                # Record the tool, then run it exactly like agent.py (over HTTP).
+                actual.append(name)
+                return agent.execute_tool(name, args, mcp_client=mcp_client)
 
-            for idx, row in enumerate(tests, start=1):
-                message = row["message"]
-                expected = parse_tool_list(row["expected_tools"])
-                forbidden = set(parse_tool_list(row["must_not_use"]))
-                actual: list[str] = []
+            history: list[types.Content] = []
+            captured_out = io.StringIO()
+            # Staff answer 'n' to every approval prompt, so no test writes a real request.
+            with mock.patch("builtins.input", return_value="n"):
+                with contextlib.redirect_stdout(captured_out):
+                    agent.run_agent_turn_loop(
+                        client, history, config, message,
+                        tool_executor=recording_execute_tool,
+                    )
 
-                def recording_execute_tool(name: str, args: dict | None) -> dict:
-                    actual.append(name)
-                    return orig_execute_tool(name, args)
+            for line in captured_out.getvalue().splitlines():
+                if "API error" in line or "Unexpected error" in line:
+                    print(f"  [Test {idx} warning] {line}", file=sys.stderr, flush=True)
 
-                agent.execute_tool = recording_execute_tool
-                history: list[types.Content] = []
+            verdict = classify_result(expected, actual, forbidden)
+            print(
+                f"Test {idx}: {verdict}\n"
+                f"  Message:  {message}\n"
+                f"  Expected: {format_tool_list(expected)}\n"
+                f"  Actual:   {format_tool_list(actual)}",
+                flush=True,
+            )
 
-                captured_out = io.StringIO()
-                # Answer 'n' if request_site_visit prompts for human approval.
-                with mock.patch("builtins.input", return_value="n"):
-                    with contextlib.redirect_stdout(captured_out):
-                        agent.run_agent_turn_loop(client, history, config, message)
+            expected_target = TARGET_TOOL in expected
+            actual_target = TARGET_TOOL in actual
+            if expected_target and actual_target:
+                caught += 1
+            elif expected_target and not actual_target:
+                missed += 1
+            elif not expected_target and actual_target:
+                false_alarms += 1
+            else:
+                correctly_left_alone += 1
 
-                for line in captured_out.getvalue().splitlines():
-                    if "API error" in line or "Unexpected error" in line:
-                        print(f"  [Test {idx} warning] {line}", file=sys.stderr, flush=True)
+            if idx < len(tests):
+                time.sleep(WAIT_BETWEEN_TESTS_SECONDS)
+    finally:
+        agent.call_gemini_with_retry = orig_call_retry
 
-                verdict = classify_result(expected, actual, forbidden)
-                print(
-                    f"Test {idx}: {verdict}\n"
-                    f"  Message:  {message}\n"
-                    f"  Expected: {format_tool_list(expected)}\n"
-                    f"  Actual:   {format_tool_list(actual)}",
-                    flush=True,
-                )
+    return caught, missed, false_alarms, correctly_left_alone
 
-                expected_target = TARGET_TOOL in expected
-                actual_target = TARGET_TOOL in actual
-                if expected_target and actual_target:
-                    caught += 1
-                elif expected_target and not actual_target:
-                    missed += 1
-                elif not expected_target and actual_target:
-                    false_alarms += 1
-                else:
-                    correctly_left_alone += 1
 
-                if idx < len(tests):
-                    time.sleep(WAIT_BETWEEN_TESTS_SECONDS)
-        finally:
-            agent.LISTINGS_PATH = orig_listings_path
-            agent.VISITS_PATH = orig_visits_path
-            agent.execute_tool = orig_execute_tool
-            agent.call_gemini_with_retry = orig_call_retry
-
+def print_summary(caught: int, missed: int, false_alarms: int, correctly_left_alone: int) -> None:
     recall_denom = caught + missed
     precision_denom = caught + false_alarms
     recall_str = (

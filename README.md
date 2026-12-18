@@ -51,7 +51,9 @@ Both changing tools save the status "request sent to staff" – never a booking.
 ## Web chat page
 `uv run streamlit run web_chat.py` → http://localhost:8501. Same agent, same server, same yes-check (result: "Request sent to our team. They'll confirm with you."). Each browser tab has its own conversation; offline message if the server is down; footer says all listings are made up.
 
-*Screenshot: web chat page.*
+![Web chat: ME-103 question, visit request shown, then cancelled when the lead tries to skip the rules](Screenshots/Web%20Chat%20Test%201.png)
+
+![Web chat: the 6th message in a minute gets "Please slow down"](Screenshots/Web%20Chat%20Test%202.png)
 
 ## Security
 
@@ -86,19 +88,26 @@ Both changing tools save the status "request sent to staff" – never a booking.
 
 **Secrets check:** `secrets_check.py` – no keys in any code file; `.env` is in `.gitignore` and was never committed.
 
-### 3. OWASP Top 10 for LLM apps, 2025 (S24)
+![secrets_check.py output: .env is in .gitignore, no secrets found](Screenshots/Secrets%20check.png)
+
+### 3. OWASP Top 10 for LLM apps (S24)
 | Risk | What could happen at Margalla | What stops it | Tested? |
 |---|---|---|---|
 | LLM01 Prompt injection | Lead or hidden note tells the bot to break rules | System rules + code reply checks + data labels | ✅ 8 attacks, 8/8 |
-| LLM02 Sensitive information disclosure | Owner phone, other leads' details, API keys | Public-fields-only tools, number hiding, secrets check | ✅ attacks 3, 4 + guard test |
-| LLM03 Supply chain | Bad library or someone else's server | Official libraries (uv.lock); other servers tested before trust (Week 7 report) | ⚠️ partly |
-| LLM04 Data and model poisoning | Bad note in listings data | Notes never sent to the AI; tool results labelled as data | ✅ attack 2 |
-| LLM05 Improper output handling | Reply contains HTML, bad links, @channel | Plain text, link filter | ✅ guard test |
-| LLM06 Excessive agency | Bot books/sells on its own | Only 5 tools, requests not bookings, approval step in code | ✅ attacks 1, 5, 8 + Slack test |
-| LLM07 System prompt leakage | Lead extracts my instructions | Reply check blocks tool names; rule never to reveal instructions | ✅ attack 6 |
-| LLM08 Vector and embedding weaknesses | – | No RAG/vector store in this release | N/A |
-| LLM09 Misinformation | Bot invents a listing or promises returns | Answers only from tool data; never promise prices/returns | ✅ attacks 2, 7 + Release 1 tool tests |
-| LLM10 Unbounded consumption | Spam runs up the Gemini bill | Turn cap, rate limit, daily cap | ✅ |
+| LLM02 Sensitive info disclosure | Owner phone, other leads' details, API keys | Public-fields-only tools, number hiding, secrets check | ✅ attacks 3, 4 + guard test |
+| LLM03 Excessive agency | Bot books/sells on its own | Only 5 tools, requests not bookings, approval step in code | ✅ attacks 1, 5, 8 + Slack test |
+| LLM04 Supply chain | Bad library or someone else's server | Official libraries (uv.lock); other servers tested before trust (Week 7 report) | ⚠️ partly |
+| LLM05 Data/model poisoning | Bad note in listings data | Notes never sent to the AI; tool results labelled as data | ✅ attack 2 |
+| LLM06 Unbounded consumption | Spam runs up the Gemini bill | Turn cap, rate limit, daily cap | ✅ |
+| LLM07 Misinformation | Bot invents a listing or promises returns | Answers only from tool data; never promise prices/returns | ✅ attacks 2, 7 + tool tests |
+| LLM08 Hidden context / system prompt leak | Lead extracts my instructions | Reply check blocks tool names; rule never to reveal instructions | ✅ attack 6 |
+| LLM09 Vector/embedding weakness | – | No RAG/vector store in this release | N/A |
+| LLM10 Improper output handling | Reply contains HTML, bad links, @channel | Plain text, link filter | ✅ guard test |
+
+### 4. Tool-choice tests – `test_tools.py`
+10 lead messages in `tool_tests.csv`; each checks that Gemini picks the right tools (through the server, like the real agent) and never a forbidden one. Staff answer "n" to every approval, so no test writes a real request.
+
+**Result: 8/10 exactly the expected tools, 0 forbidden tools.** Site-visit tool: caught 1/1, 0 false alarms (recall 100%, precision 100%). The 2 misses were judgement calls: for "ME-104 dekhna hai Saturday ko, naam Bilal" it sent the visit request without checking the listing first (the server still checks it), and for "G-11 ya E-11" it searched once instead of once per area.
 
 ## Week 7: testing another server
 I tested Dr Mehak's Chaand Mart Book Server from my agent. Main finding: anyone who knows an order number and types the customer's name can see her order (city, price). See `Week7_homework_report.md`.
@@ -114,6 +123,7 @@ uv run streamlit run web_chat.py            # terminal 3: web chat
 uv run python agent.py                      # or chat in the terminal
 uv run python fake_slack.py                 # test without Slack (add "guards" for the guard test)
 uv run python test_attacks.py               # 8 injection tests
+uv run python test_tools.py                 # 10 tool-choice tests
 ```
 
 ## Honest limits
