@@ -46,7 +46,7 @@ Both changing tools save the status "request sent to staff" – never a booking.
 - **Yes-before-action in code:** before a visit request or handoff, the bot shows exactly what it will send (listing, day, time, name) and waits for "yes / haan / ji" from the same person in the same thread. Anything else cancels. Gemini can't skip this.
 - Result says "Request sent to our team", never "booked".
 
-*Screenshot: live Slack thread – ME-103 question → visit request → yes → "Request sent to our team".*
+![Live Slack thread: ME-103 question → visit request → yes → "Request sent to our team"](Screenshots/Slack%20Bot%20Thread%201.png)
 
 ## Web chat page
 `uv run streamlit run web_chat.py` → http://localhost:8501. Same agent, same server, same yes-check (result: "Request sent to our team. They'll confirm with you."). Each browser tab has its own conversation; offline message if the server is down; footer says all listings are made up.
