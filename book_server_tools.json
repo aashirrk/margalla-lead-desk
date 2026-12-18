@@ -1,0 +1,129 @@
+{
+  "book_browse_catalog": {
+    "description": "List the women's garments and shoes we sell, with price and which sizes are in stock.\n\nReads only, changes nothing. Use it for \"what do you have?\", \"how much is X?\",\n\"which sizes does X come in?\". No order number needed.\n",
+    "input_schema": {
+      "properties": {
+        "search": {
+          "default": "",
+          "description": "Item name or part of it, e.g. 'kurta' or 'khussa'. Leave empty to list everything.",
+          "title": "Search",
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "title": "book_browse_catalogArguments"
+    }
+  },
+  "book_check_size": {
+    "description": "Say how many pieces of one women's item are in stock in one size.\n\nReads only, changes nothing. Use it for \"do you have X in size Y?\".\n",
+    "input_schema": {
+      "properties": {
+        "item": {
+          "description": "Item name or part of it, e.g. 'khaddar kurta'",
+          "title": "Item",
+          "type": "string"
+        },
+        "size": {
+          "description": "Size, e.g. S, M, L, XL, or a shoe size like 38",
+          "title": "Size",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item",
+        "size"
+      ],
+      "type": "object",
+      "title": "book_check_sizeArguments"
+    }
+  },
+  "book_request_order": {
+    "description": "Request a new order for a women's garment or shoe that is in stock.\n\nChanges data: adds one row to order_requests.csv with status 'pending'. It does NOT take the\npiece out of stock and does NOT create the order yet; a staff member confirms it first.\nSo never tell the customer the order is confirmed or shipped.\n",
+    "input_schema": {
+      "properties": {
+        "customer": {
+          "description": "Customer's name, as they gave it",
+          "maxLength": 80,
+          "title": "Customer",
+          "type": "string"
+        },
+        "item": {
+          "description": "Item name or part of it, e.g. 'khussa'",
+          "title": "Item",
+          "type": "string"
+        },
+        "size": {
+          "description": "Size wanted, e.g. M or 38",
+          "title": "Size",
+          "type": "string"
+        },
+        "city": {
+          "description": "Delivery city, e.g. Lahore",
+          "maxLength": 60,
+          "title": "City",
+          "type": "string"
+        }
+      },
+      "required": [
+        "customer",
+        "item",
+        "size",
+        "city"
+      ],
+      "type": "object",
+      "title": "book_request_orderArguments"
+    }
+  },
+  "book_order_status": {
+    "description": "Look up one order: item, size, price, city, delivery status, and whether the 14-day exchange window is open.\n\nReads only, changes nothing. The name must match the order, or you get an error.\n",
+    "input_schema": {
+      "properties": {
+        "order_id": {
+          "description": "The 4-digit order number the customer gave, e.g. 1203. Never guess it.",
+          "title": "Order Id",
+          "type": "string"
+        },
+        "customer": {
+          "description": "The name on the order, as the customer gave it",
+          "title": "Customer",
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_id",
+        "customer"
+      ],
+      "type": "object",
+      "title": "book_order_statusArguments"
+    }
+  },
+  "book_request_exchange": {
+    "description": "Exchange an order for a different size. One exchange per order.\n\nChanges data. The shop rules in store.py decide if it's allowed: within 14 days of delivery\n(or before dispatch), new size in stock, and no other open request on the order. If allowed,\nthe exchange is recorded and then carried out (stock and order updated). Exchanges only, no refunds.\n",
+    "input_schema": {
+      "properties": {
+        "order_id": {
+          "description": "The 4-digit order number the customer gave, e.g. 1203. Never guess it.",
+          "title": "Order Id",
+          "type": "string"
+        },
+        "customer": {
+          "description": "The name on the order, as the customer gave it",
+          "title": "Customer",
+          "type": "string"
+        },
+        "new_size": {
+          "description": "The size the customer wants instead, e.g. L or 39",
+          "title": "New Size",
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_id",
+        "customer",
+        "new_size"
+      ],
+      "type": "object",
+      "title": "book_request_exchangeArguments"
+    }
+  }
+}
