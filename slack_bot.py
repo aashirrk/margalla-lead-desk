@@ -18,10 +18,9 @@ from dotenv import load_dotenv
 from google.genai import types
 
 import agent
+import guards
 
 BURST_WAIT_SECONDS = 3  # wait this long after the last message in a thread
-RATE_LIMIT_MAX = 5  # at most this many messages per person...
-RATE_LIMIT_WINDOW = 60  # ...in this many seconds
 YES_WORDS = {"yes", "haan", "ji"}
 WRITE_TOOLS = {"request_site_visit", "hand_to_agent"}
 
@@ -87,7 +86,6 @@ class MargallaSlackBot:
         self.sent_message = sent_message
         self.threads: dict[tuple[str, str], ThreadState] = {}
         self.seen_events: deque[tuple[str, str]] = deque(maxlen=2000)
-        self.user_times: dict[str, deque[float]] = {}
         self.lock = threading.Lock()
         self.mcp: agent.MCPToolClient | None = None
 
@@ -132,8 +130,8 @@ class MargallaSlackBot:
         thread_ts = event.get("thread_ts") or ts  # top-level message starts a new thread
         print(f"[incoming] thread={channel}/{thread_ts} user={user}: {text}")
 
-        # Rate limit happens before any Gemini call.
-        if not self.allow(user):
+        # Rate limit happens before any Gemini call (guards.py logs it).
+        if not guards.allow_message(user):
             print(f"[rate limited] user={user} thread={channel}/{thread_ts}: {text}")
             return
         if not text:
@@ -150,18 +148,6 @@ class MargallaSlackBot:
         )
         timer.daemon = True
         timer.start()
-
-    def allow(self, user: str) -> bool:
-        """Sliding window: max RATE_LIMIT_MAX messages per user per RATE_LIMIT_WINDOW s."""
-        now = time.monotonic()
-        with self.lock:
-            times = self.user_times.setdefault(user, deque())
-            while times and now - times[0] > RATE_LIMIT_WINDOW:
-                times.popleft()
-            if len(times) >= RATE_LIMIT_MAX:
-                return False
-            times.append(now)
-            return True
 
     def _thread(self, channel: str, thread_ts: str) -> ThreadState:
         with self.lock:
@@ -193,6 +179,8 @@ class MargallaSlackBot:
                 print(f"[error] thread={label}: {type(exc).__name__}: {exc}")
                 reply = "Sorry, something went wrong. Please try again."
             if reply:
+                # Hide private numbers, drop outside links and HTML before sending.
+                reply = guards.clean_reply(reply, batch[-1][0])
                 print(f"[reply] thread={label}: {reply}")
                 self.post(channel, thread_ts, reply)
 
@@ -211,6 +199,10 @@ class MargallaSlackBot:
             if users == {pending["user"]} and is_yes(combined):
                 return self._run_confirmed(state, pending, combined, label)
             print(f"[confirmation] thread={label}: cancelled (got {combined!r} from {sorted(users)})")
+            guards.log_block(
+                "cancelled request", last_user,
+                f"{pending['tool']} for {pending['args'].get('listing_id') or 'no listing'}: reply was not yes",
+            )
             note = "Okay, I cancelled that request. Nothing was sent to our team."
             # Let Gemini know it was cancelled, then answer the new message normally.
             state.history.append(types.Content(role="model", parts=[types.Part.from_text(text=note)]))
@@ -221,13 +213,22 @@ class MargallaSlackBot:
 
     def _run_gemini(self, state: ThreadState, text: str, user: str) -> str:
         """agent.py's loop (rules, 5-turn cap, reply checks) with a Slack tool gate."""
+        # Daily cap for the whole app: no Gemini call at all once it's used up.
+        if guards.daily_cap_reached():
+            guards.log_block("daily cap", user, f"{guards.DAILY_GEMINI_CAP} Gemini calls used today")
+            return guards.BUSY_MESSAGE
+        history_size = len(state.history)
         _, reply = agent.run_agent_turn_loop(
-            self.client,
+            guards.CappedGeminiClient(self.client),  # counts every Gemini call
             state.history,
             self.config,
             text,
             tool_executor=lambda name, args: self._execute(state, user, name, args),
         )
+        if not reply and guards.daily_cap_reached():  # cap ran out mid-answer
+            del state.history[history_size:]  # drop the half-finished turn
+            guards.log_block("daily cap", user, f"{guards.DAILY_GEMINI_CAP} Gemini calls used today")
+            return guards.BUSY_MESSAGE
         return reply or "Sorry, I couldn't answer that just now. Please try again."
 
     def _execute(self, state: ThreadState, user: str, name: str, args: dict) -> dict:
@@ -288,7 +289,7 @@ class MargallaSlackBot:
             what = "this request to a staff member"
         return (
             f"I will send {what} to our team:\n{details}\n"
-            "Reply *yes* (or haan / ji) to send it. Anything else cancels it."
+            "Reply yes (or haan / ji) to send it. Anything else cancels it."
         )
 
     def _run_confirmed(self, state: ThreadState, pending: dict, text: str, label: str) -> str:
@@ -349,7 +350,10 @@ def main() -> None:
     bot_user_id = app.client.auth_test()["user_id"]
 
     def post(channel: str, thread_ts: str, text: str) -> None:
-        app.client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text)
+        # Plain text only: no Slack formatting, links or @mentions in replies.
+        app.client.chat_postMessage(
+            channel=channel, thread_ts=thread_ts, text=guards.slack_plain(text), mrkdwn=False
+        )
 
     try:
         with MargallaSlackBot(post, bot_user_id) as bot:

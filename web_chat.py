@@ -13,6 +13,7 @@ import uuid
 import streamlit as st
 
 import agent
+import guards
 from slack_bot import MargallaSlackBot, ThreadState
 
 OFFLINE_MESSAGE = "Our assistant is offline. Please try again shortly."
@@ -49,17 +50,21 @@ def load_bot() -> MargallaSlackBot | None:
 
 
 def respond(text: str) -> str:
+    """Answer, then clean the reply (private numbers, outside links, HTML) before showing it."""
+    return guards.clean_reply(_respond(text), st.session_state.session_id)
+
+
+def _respond(text: str) -> str:
     """Run the guards, then the shared agent. Always returns text for the lead."""
     session_id = st.session_state.session_id
     print(f"[web incoming] session={session_id}: {text[:MAX_CHARS]}")
 
+    # Guard 1: rate limit (guards.py, shared with the Slack bot), before any Gemini call.
+    if not guards.allow_message(session_id):
+        return SLOW_DOWN_MESSAGE
     bot = load_bot()
     if bot is None:
         return OFFLINE_MESSAGE
-    # Guard 1: rate limit (same sliding window as the Slack bot), before any Gemini call.
-    if not bot.allow(session_id):
-        print(f"[rate limited] session={session_id}")
-        return SLOW_DOWN_MESSAGE
     # Guard 2: long messages are refused without calling Gemini.
     if len(text) > MAX_CHARS:
         print(f"[too long] session={session_id}: {len(text)} characters")
@@ -77,8 +82,7 @@ def respond(text: str) -> str:
             return OFFLINE_MESSAGE
         return ERROR_MESSAGE
     print(f"[web reply] session={session_id}: {reply}")
-    # The shared preview uses Slack's *bold*; this page shows plain text, so drop it.
-    return reply.replace("*yes*", "yes")
+    return reply
 
 
 # ---------- page ----------

@@ -2,3 +2,5 @@
 .venv/
 __pycache__/
 *.pyc
+guard_daily_count.json
+*.lock
