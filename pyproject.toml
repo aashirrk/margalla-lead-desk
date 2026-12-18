@@ -6,4 +6,5 @@ dependencies = [
     "google-genai>=3.7.0",
     "mcp>=2.3.0",
     "python-dotenv>=1.2.4",
+    "slack-bolt>=1.31.2",
 ]

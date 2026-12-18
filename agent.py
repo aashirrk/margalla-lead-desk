@@ -9,7 +9,7 @@ import time
 from concurrent.futures import Future
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 from google import genai
@@ -1061,8 +1061,13 @@ def run_agent_turn_loop(
     config: types.GenerateContentConfig,
     user_message: str,
     mcp_client: MCPToolClient | None = None,
+    tool_executor: Callable[[str, dict], dict] | None = None,
 ) -> tuple[list[str], str]:
-    """Handle one user message using a manual tool loop capped at 5 turns."""
+    """Handle one user message using a manual tool loop capped at 5 turns.
+
+    tool_executor (optional) replaces execute_tool, e.g. for the Slack bot. If it
+    returns a "pause_with_reply" text, the loop stops and that text is the reply.
+    """
     tools_called: list[str] = []
     visit_request_succeeded = False
     history.append(
@@ -1103,13 +1108,21 @@ def run_agent_turn_loop(
 
         print(f"[Turn {turn}] Tokens: {tokens_str}")
         response_parts = []
+        pause_reply: str | None = None
         for call in function_calls:
             call_args = dict(call.args) if call.args else {}
             tools_called.append(call.name)
             print(f"  Tool requested: {call.name}")
             print(f"  Inputs: {json.dumps(call_args, ensure_ascii=False)}")
 
-            result = execute_tool(call.name, call_args, mcp_client=mcp_client)
+            if tool_executor is not None:
+                result = tool_executor(call.name, call_args)
+            else:
+                result = execute_tool(call.name, call_args, mcp_client=mcp_client)
+            # A custom executor can pause the loop (e.g. to wait for a lead's "yes").
+            if "pause_with_reply" in result:
+                result = dict(result)
+                pause_reply = pause_reply or result.pop("pause_with_reply")
             print(f"  Returned: {json.dumps(result, ensure_ascii=False)}")
 
             data = result.get("data")
@@ -1129,6 +1142,13 @@ def run_agent_turn_loop(
             )
 
         history.append(types.Content(role="user", parts=response_parts))
+
+        if pause_reply:
+            history.append(
+                types.Content(role="model", parts=[types.Part.from_text(text=pause_reply)])
+            )
+            print(f"\nAgent: {pause_reply}")
+            return tools_called, pause_reply
 
     # Keep turn history alternating cleanly if the 5-turn limit is reached mid-tool-loop.
     fallback = (
