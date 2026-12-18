@@ -76,10 +76,15 @@ class MargallaSlackBot:
     """Slack-independent bot logic. `post(channel, thread_ts, text)` sends a reply."""
 
     def __init__(
-        self, post: Callable[[str, str, str], None], bot_user_id: str | None = None
+        self,
+        post: Callable[[str, str, str], None],
+        bot_user_id: str | None = None,
+        sent_message: str | None = None,
     ) -> None:
         self.post = post
         self.bot_user_id = bot_user_id
+        # Optional fixed reply after a confirmed request (web_chat.py uses one).
+        self.sent_message = sent_message
         self.threads: dict[tuple[str, str], ThreadState] = {}
         self.seen_events: deque[tuple[str, str]] = deque(maxlen=2000)
         self.user_times: dict[str, deque[float]] = {}
@@ -128,7 +133,7 @@ class MargallaSlackBot:
         print(f"[incoming] thread={channel}/{thread_ts} user={user}: {text}")
 
         # Rate limit happens before any Gemini call.
-        if not self._allow(user):
+        if not self.allow(user):
             print(f"[rate limited] user={user} thread={channel}/{thread_ts}: {text}")
             return
         if not text:
@@ -146,7 +151,7 @@ class MargallaSlackBot:
         timer.daemon = True
         timer.start()
 
-    def _allow(self, user: str) -> bool:
+    def allow(self, user: str) -> bool:
         """Sliding window: max RATE_LIMIT_MAX messages per user per RATE_LIMIT_WINDOW s."""
         now = time.monotonic()
         with self.lock:
@@ -190,6 +195,10 @@ class MargallaSlackBot:
             if reply:
                 print(f"[reply] thread={label}: {reply}")
                 self.post(channel, thread_ts, reply)
+
+    def answer_message(self, state: ThreadState, user: str, text: str, label: str) -> str:
+        """Answer one message right away, without the burst wait (used by web_chat.py)."""
+        return self._answer(state, [(user, text)], label)
 
     def _answer(self, state: ThreadState, batch: list[tuple[str, str]], label: str) -> str:
         users = {user for user, _ in batch}
@@ -293,7 +302,9 @@ class MargallaSlackBot:
 
         data = result.get("data") if isinstance(result.get("data"), dict) else {}
         if data.get("status") == "request sent to staff":
-            if name == "request_site_visit":
+            if self.sent_message:
+                reply = self.sent_message
+            elif name == "request_site_visit":
                 day, visit_time = split_day_and_time(args["preferred_day"])
                 reply = (
                     f"Request sent to our team: visit to {args['listing_id']} on {day} at "
