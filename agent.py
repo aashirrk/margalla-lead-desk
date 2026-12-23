@@ -1245,6 +1245,7 @@ def run_agent_turn_loop(
     """
     tools_called: list[str] = []
     visit_request_succeeded = False
+    size_before = len(history)
     history.append(
         types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
     )
@@ -1254,14 +1255,12 @@ def run_agent_turn_loop(
             response = call_gemini_with_retry(client, history, config)
         except errors.APIError as exc:
             print(f"[Turn {turn}] Gemini API error ({exc.code}): {exc.message}")
-            # Remove the dangling user turn if no model response was added yet.
-            if history and history[-1].role == "user":
-                history.pop()
+            # Drop the whole half-finished message, so "please try again" starts clean.
+            del history[size_before:]
             return tools_called, ""
         except Exception as exc:
             print(f"[Turn {turn}] Unexpected error calling Gemini: {exc}")
-            if history and history[-1].role == "user":
-                history.pop()
+            del history[size_before:]
             return tools_called, ""
 
         tokens_str = format_tokens(response.usage_metadata)

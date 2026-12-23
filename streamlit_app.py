@@ -20,6 +20,12 @@ from pathlib import Path
 
 import streamlit as st
 
+# Show every log line in "Manage app" right away. Online, Python holds them back otherwise.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(line_buffering=True)
+os.environ["PYTHONUNBUFFERED"] = "1"  # the same for the server and the Slack bot
+
 FOLDER = Path(__file__).resolve().parent
 KEYS = ("GEMINI_API_KEY", "MARGALLA_SERVER_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
 
