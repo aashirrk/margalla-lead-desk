@@ -19,6 +19,7 @@ from google.genai import types
 
 import agent
 import guards
+import saved_state
 
 BURST_WAIT_SECONDS = 3  # wait this long after the last message in a thread
 YES_WORDS = {"yes", "haan", "ji"}
@@ -62,13 +63,26 @@ def wrap(data: dict) -> dict:
 class ThreadState:
     """Memory and buffers for one Slack thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, save_as: str | None = None) -> None:
+        self.save_as = save_as  # name in waiting_requests.json (None = memory only)
         self.history: list[types.Content] = []  # Gemini conversation for this thread
         self.buffer: list[tuple[str, str]] = []  # (user, text) waiting for the burst timer
         self.generation = 0  # bumps on every new message, so only the last timer answers
-        self.pending: dict | None = None  # write tool waiting for the lead's "yes"
+        # Write tool waiting for the lead's "yes", read back from the file after a restart.
+        self._pending: dict | None = saved_state.load(save_as) if save_as else None
         self.buffer_lock = threading.Lock()
         self.run_lock = threading.Lock()  # one answer per thread at a time
+
+    @property
+    def pending(self) -> dict | None:
+        return self._pending
+
+    @pending.setter
+    def pending(self, waiting: dict | None) -> None:
+        """Every change is written to the file too, so a restart can't lose it."""
+        self._pending = waiting
+        if self.save_as:
+            saved_state.save(self.save_as, waiting)
 
 
 class MargallaSlackBot:
@@ -151,11 +165,17 @@ class MargallaSlackBot:
 
     def _thread(self, channel: str, thread_ts: str) -> ThreadState:
         with self.lock:
-            return self.threads.setdefault((channel, thread_ts), ThreadState())
+            if (channel, thread_ts) not in self.threads:
+                self.threads[(channel, thread_ts)] = ThreadState(f"{channel}/{thread_ts}")
+            return self.threads[(channel, thread_ts)]
 
     def tracks_thread(self, channel: str, thread_ts: str | None) -> bool:
-        """True if the bot is already talking in this thread."""
-        return bool(thread_ts) and (channel, thread_ts) in self.threads
+        """True if the bot is already talking in this thread, or was before a restart."""
+        if not thread_ts:
+            return False
+        return (channel, thread_ts) in self.threads or bool(
+            saved_state.load(f"{channel}/{thread_ts}")
+        )
 
     # ---------- answering ----------
 
@@ -195,9 +215,12 @@ class MargallaSlackBot:
 
         # A visit/handoff is waiting for "yes": only that exact person saying yes runs it.
         if state.pending:
-            pending, state.pending = state.pending, None
+            pending = state.pending
             if users == {pending["user"]} and is_yes(combined):
-                return self._run_confirmed(state, pending, combined, label)
+                reply = self._run_confirmed(state, pending, combined, label)
+                state.pending = None  # forget it only after it was sent
+                return reply
+            state.pending = None
             print(f"[confirmation] thread={label}: cancelled (got {combined!r} from {sorted(users)})")
             guards.log_block(
                 "cancelled request", last_user,

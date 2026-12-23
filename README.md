@@ -126,7 +126,20 @@ uv run python test_attacks.py               # 8 injection tests
 uv run python test_tools.py                 # 10 tool-choice tests
 ```
 
+## Restarts, repeats and clashes
+- **Restart:** a visit or handoff waiting for the lead's "yes" is saved in `waiting_requests.json`, so a restart can't lose it (`saved_state.py`).
+- **Once only:** the same visit (listing, name, day and time) is saved once in 24 hours, even if the message arrives twice.
+- **Clash check:** `request_site_visit` refuses a visit less than an hour from another request for the same listing. It says why and offers free times. The check is in the server, so every front door gets it. `visit_requests.csv` is the one shared list.
+- `test_restart.py` and `test_clash.py` check all three without using Gemini (the server must be running).
+
+## Online version
+`streamlit_app.py` is the main file for Streamlit Community Cloud. It starts the Lead Server, the Slack bot (if its keys are in the Secrets box) and the web page together. Keys go only in the Secrets box.
+
 ## Honest limits
+- A day or time the code can't read clearly ("Saturday morning") is saved without a clash check, so staff must check it.
+- After a restart the web page can't reconnect a lead to a waiting request, because it has no login. Slack threads can.
+- Streamlit's disk is wiped on restart, so lasting data needs a database outside the app.
+- No document search (RAG), and no memory of a lead between chats.
 - A typed name is not proof of identity; a real desk needs a phone/OTP check.
 - The yes-check lives in the Slack bot and web chat, not in the server: anything else holding the server token could call the changing tools directly.
 - Word-based reply checks can miss a lie phrased differently or give false alarms; I read every BROKE line myself.

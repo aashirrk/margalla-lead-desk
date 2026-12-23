@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 guard_daily_count.json
 *.lock
+.streamlit/secrets.toml
+waiting_requests.json
+waiting_requests.tmp
